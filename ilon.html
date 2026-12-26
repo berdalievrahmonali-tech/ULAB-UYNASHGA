@@ -1,0 +1,156 @@
+<!DOCTYPE html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ilon va narvon</title><style>body{margin:0;background:#141026;color:#fff;font-family:sans-serif;text-align:center;padding:12px}button,input,a.b{font-size:18px;border:0;border-radius:12px;padding:12px;margin:5px;width:90%;max-width:360px;box-sizing:border-box;display:inline-block}button,a.b{background:#ffb300;color:#222;font-weight:bold;text-decoration:none}button:disabled{opacity:.4}svg.board{width:100%;max-width:480px}#die{font-size:80px;line-height:1}.roll{display:inline-block;animation:r .15s linear infinite}@keyframes r{to{transform:rotate(360deg)}}</style></head><body><div id="app"></div><script>/* Ulanish: telefonlar server (MQTT) orqali bog'lanadi */
+const CDN=['https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js','https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js'];
+const BROKERS=['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt','wss://test.mosquitto.org:8081'];
+function loadPeer(i=0){
+  if(window.mqtt)return Promise.resolve();
+  if(i>=CDN.length)return Promise.reject();
+  return new Promise((ok,no)=>{const e=document.createElement('script');e.src=CDN[i];e.onload=ok;e.onerror=no;document.head.appendChild(e);}).catch(()=>loadPeer(i+1));
+}
+function emitter(o){
+  const h={};
+  o.on=(e,f)=>{(h[e]=h[e]||[]).push(f);};
+  o.once=(e,f)=>{let done=false;o.on(e,x=>{if(!done){done=true;f(x);}});};
+  o.emit=(e,x)=>(h[e]||[]).slice().forEach(f=>f(x));
+  return o;
+}
+const rid=()=>Math.random().toString(36).slice(2,10);
+class Peer{
+  constructor(id,url){
+    emitter(this);this.destroyed=false;this.conns={};this.client=null;this.bye=null;
+    if(id)this.listen(id,url);else setTimeout(()=>this.emit('open'),0);
+  }
+  listen(id,url){
+    let opened=false;
+    const cl=this.client=mqtt.connect(url,{reconnectPeriod:2000,will:{topic:id+'/all',payload:'{"t":"close"}',qos:1}});
+    const out=(c,m)=>cl.publish(id+'/c/'+c,JSON.stringify(m),{qos:1});
+    setTimeout(()=>{if(!opened&&!this.destroyed)this.emit('error',{type:'server'});},6000);
+    this.bye=()=>cl.publish(id+'/all','{"t":"close"}',{qos:1});
+    cl.on('connect',()=>cl.subscribe(id+'/h',{qos:1},err=>{
+      if(err)return this.emit('error',{type:'server'});
+      if(!opened){opened=true;this.emit('open');}
+    }));
+    cl.on('message',(t,buf)=>{
+      let m;try{m=JSON.parse(buf.toString());}catch(e){return;}
+      let conn=this.conns[m.c];
+      if(m.t==='open'){
+        if(!conn){
+          conn=this.conns[m.c]=emitter({open:true});
+          conn.send=d=>out(m.c,{t:'data',d});
+          this.emit('connection',conn);
+        }
+        out(m.c,{t:'ok'});
+      }else if(conn&&m.t==='data')conn.emit('data',m.d);
+      else if(conn&&m.t==='close'){conn.open=false;delete this.conns[m.c];conn.emit('close');}
+    });
+    cl.on('error',()=>{if(!opened)this.emit('error',{type:'server'});});
+  }
+  connect(id,url){
+    if(this.client)this.client.end(true);
+    const c=rid(),conn=emitter({open:false});
+    const cl=this.client=mqtt.connect(url,{reconnectPeriod:0,will:{topic:id+'/h',payload:JSON.stringify({c,t:'close'}),qos:1}});
+    const out=m=>cl.publish(id+'/h',JSON.stringify({c,...m}),{qos:1});
+    const live=()=>!this.destroyed&&this.client===cl;
+    conn.send=d=>out({t:'data',d});
+    this.bye=()=>out({t:'close'});
+    const wait=setTimeout(()=>{if(live()&&!conn.open)this.emit('error',{type:'peer-unavailable'});},9000);
+    const lost=()=>{if(live()&&conn.open){conn.open=false;conn.emit('close');}};
+    cl.on('connect',()=>cl.subscribe([id+'/c/'+c,id+'/all'],{qos:1},()=>out({t:'open'})));
+    cl.on('message',(t,buf)=>{
+      if(!live())return;
+      let m;try{m=JSON.parse(buf.toString());}catch(e){return;}
+      if(m.t==='ok'&&!conn.open){conn.open=true;clearTimeout(wait);conn.emit('open');}
+      else if(m.t==='data')conn.emit('data',m.d);
+      else if(m.t==='close')lost();
+    });
+    cl.on('close',lost);
+    return conn;
+  }
+  reconnect(){}
+  destroy(){
+    this.destroyed=true;
+    if(this.client){if(this.bye)this.bye();this.client.end();}
+  }
+}
+
+const C=['#e53935','#1e88e5','#2e7d32','#fff'],N=['Qizil','Ko‘k','Yashil','Oq'],P='ilonuz-v1-';
+const J={9:14,18:37,25:54,28:51,56:64,68:88,76:97,79:100,99:77,95:86,93:69,87:24,67:30,63:19,60:23,16:7};
+const app=document.getElementById('app'),tok=rid();
+let peer,conns=[],host=false,S=null,me=0,code='',name='',hc,shown=[],busy=false;
+const esc=t=>String(t).replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';');
+function xy(n){const r=Math.floor((n-1)/10),k=(n-1)%10;return[(r%2?9-k:k)*10+5,95-r*10];}
+function board(pos){
+  let h='<svg class="board" viewBox="0 0 100 108">';
+  const col=['#ef5350','#ff8a65','#4dd0e1','#f06292','#aed581','#ffd54f'];
+  for(let n=1;n<=100;n++){const[x,y]=xy(n);h+=`<rect x="${x-5}" y="${y-5}" width="10" height="10" fill="${col[n*5%6]}"/><text x="${x}" y="${y-1.5}" font-size="3" text-anchor="middle">${n}</text>`;}
+  for(const a in J){const[x,y]=xy(+a),[u,v]=xy(J[a]);
+    if(J[a]>a)h+=`<path d="M${x-1.5} ${y}L${u-1.5} ${v}M${x+1.5} ${y}L${u+1.5} ${v}" stroke="#4e342e" stroke-width=".8" fill="none"/><path d="M${x} ${y}L${u} ${v}" stroke="#4e342e" stroke-width="3" stroke-dasharray=".7 2"/>`;
+    else h+=`<path d="M${x} ${y}C${x+12} ${(y*2+v)/3} ${u-12} ${(y+v*2)/3} ${u} ${v}" stroke="#33691e" stroke-width="2.2" fill="none" stroke-linecap="round" opacity=".9"/><circle cx="${x}" cy="${y}" r="2.2" fill="#7cb342"/><circle cx="${x}" cy="${y-.7}" r=".5"/>`;}
+  pos.forEach((p,i)=>{let[x,y]=p?xy(p):[10+i*10,108];x+=p?(i%2?2:-2):0;y+=p?(i>1?2:-1):-2;
+    h+=`<g transform="translate(${x} ${y})" fill="${C[i]}" stroke="#000" stroke-width=".4"><path d="M-2.6 3Q-.6 1-1-1.5H1Q.6 1 2.6 3Z"/><circle cy="-2.6" r="1.7"/></g>`;});
+  return h+'</svg>';
+}
+function home(msg=''){
+  const h=location.hash.slice(1);
+  app.innerHTML=`<h2>🐍 Ilon va narvon</h2><p>${msg}</p><input id="nm" placeholder="Ismingiz" maxlength="12"><button id="a">Yangi xona ochish</button><input id="cd" placeholder="Xona kodi" value="${esc(h)}"><button id="b">Kirish</button><button id="c">Botga qarshi</button><a class="b" href="index.html">← Menyu</a>`;
+  const nm=()=>name=document.getElementById('nm').value.trim()||'O‘yinchi';
+  document.getElementById('a').onclick=()=>{nm();start(()=>open(0))};
+  document.getElementById('b').onclick=()=>{nm();const c=document.getElementById('cd').value.trim().toUpperCase();if(c)start(()=>join(c))};
+  document.getElementById('c').onclick=()=>{nm();host=true;code='';me=0;S={names:[name,'Bot'],bot:[false,true],pos:[0,0],turn:0,die:1,n:0,on:true,win:-1,msg:''};shown=[0,0];draw();};
+}
+function start(f){app.innerHTML='<h3>Ulanmoqda…</h3><button onclick="location.reload()">Bekor qilish</button>';loadPeer().then(f).catch(()=>home('Internetni tekshiring'));}
+function open(b){
+  host=true;me=0;code='ABC'[b]+rid().slice(0,4).toUpperCase();
+  const p=peer=new Peer(P+code,BROKERS[b]),toks=[tok];
+  p.once('open',()=>{S={names:[name],bot:[false],pos:[0],turn:0,die:1,n:0,on:false,win:-1,msg:''};draw();});
+  p.on('error',()=>{if(S)return;p.destroy();b<2?open(b+1):home('Server javob bermadi');});
+  p.on('connection',c=>{let i=-1;
+    c.on('data',m=>{
+      if(m.t==='join'){i=toks.indexOf(m.tok);
+        if(i<0){if(S.on||S.names.length>3)return c.send({t:'full'});i=toks.push(m.tok)-1;S.names.push(String(m.name).slice(0,12));S.pos.push(0);S.bot.push(false);}
+        conns[i]=c;S.bot[i]=false;send();}
+      else if(m.t==='roll'&&i===S.turn)roll();
+    });
+    c.on('close',()=>{if(i>0&&conns[i]===c){S.bot[i]=true;send();}});
+  });
+}
+function join(c){
+  host=false;code=c;const p=peer=new Peer();
+  p.once('open',()=>{const link=()=>{hc=p.connect(P+c,BROKERS['ABC'.indexOf(c[0])]||BROKERS[0]);
+    hc.on('open',()=>hc.send({t:'join',name,tok}));
+    hc.on('data',m=>{if(m.t==='full')return home('Xona to‘la');me=m.you;S=m.s;draw();});
+    hc.on('close',()=>setTimeout(link,2000));};link();});
+  p.on('error',()=>{p.destroy();S=null;home('Xona topilmadi');});
+}
+function send(){conns.forEach((c,i)=>c&&c.open&&c.send({t:'s',s:S,you:i}));draw();}
+function roll(){
+  if(!S.on||S.win>=0||Date.now()<(S.wait||0))return;
+  const i=S.turn,d=1+Math.random()*6|0;let p=S.pos[i]+d;S.die=d;S.n++;S.wait=Date.now()+1400;
+  S.msg=`${S.names[i]}: ${d}`;
+  if(p>100){p=S.pos[i];S.msg+=' — aniq 100 kerak';}
+  else if(J[p]){S.msg+=J[p]>p?' 🪜 narvon!':' 🐍 ilon!';p=J[p];}
+  S.pos[i]=p;
+  if(p===100)S.win=i;else if(d!==6)S.turn=(i+1)%S.names.length;
+  send();
+}
+let last=0;
+function draw(){
+  if(S.n!==last){last=S.n;busy=true;render();setTimeout(()=>{busy=false;shown=S.pos.slice();render();},800);}
+  else{if(!busy)shown=S.pos.slice();render();}
+}
+function render(){
+  const my=S.on&&S.win<0&&S.turn===me&&!busy;
+  let h=`<div>${S.names.map((n,i)=>`<span style="color:${C[i]}">● ${esc(n)}${i===me?' (siz)':''}</span>`).join(' &nbsp; ')}</div>`;
+  h+=board(S.names.map((_,i)=>shown[i]||0));
+  if(!S.on){h+=`<h2>Kod: ${code}</h2><p>${S.names.length}/4 o‘yinchi</p>`;
+    if(host)h+=`<button id="cp">Havolani nusxalash</button><button id="go" ${S.names.length<2?'disabled':''}>O‘yinni boshlash</button>`;}
+  else{h+=`<div id="die"><span class="${busy?'roll':''}">${'⚀⚁⚂⚃⚄⚅'[S.die-1]}</span></div><p>${busy?'Tosh otilmoqda…':esc(S.msg)}</p>`;
+    h+=S.win>=0&&!busy?`<h2>🏆 ${esc(S.names[S.win])} yutdi!</h2>`:`<button id="r" ${my?'':'disabled'}>${my?'🎲 Tosh otish':N[S.turn]+' navbati'}</button>`;}
+  app.innerHTML=h+'<button onclick="location.href=\'index.html\'">← Menyu</button>';
+  const q=(id,f)=>{const e=document.getElementById(id);if(e)e.onclick=f;};
+  q('go',()=>{S.on=true;send();});
+  q('cp',()=>navigator.clipboard.writeText(location.href.split('#')[0]+'#'+code));
+  q('r',()=>host?roll():hc.send({t:'roll'}));
+}
+setInterval(()=>{if(host&&S&&S.on&&S.win<0&&S.bot[S.turn])roll();},1800);
+home();
+</script></body></html>
